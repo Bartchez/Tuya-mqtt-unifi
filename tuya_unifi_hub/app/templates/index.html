@@ -554,9 +554,13 @@
                     </div>
                     <div class="mb-3">
                         <label class="form-label">Wybierz punkt danych Tuya (DPS)</label>
-                        <select class="form-select" id="map_dps_select" required>
+                        <select class="form-select" id="map_dps_select" onchange="onMappingDpsChange()" required>
                             <option value="">Wybierz DPS...</option>
                         </select>
+                        <div id="map_dps_custom_wrap" class="mt-2" style="display:none;">
+                            <input type="text" class="form-control font-monospace border-primary" id="map_dps_custom" placeholder="Wpisz ręcznie numer lub kod DPS (np. 1, 2, 3, 7, 20)...">
+                            <small class="text-muted">Przydatne dla urządzeń Zigbee za bramką, gdy brakuje numeru DPS na liście.</small>
+                        </div>
                     </div>
                     <div class="mb-3">
                         <label class="form-label">Typ elementu MQTT</label>
@@ -1372,6 +1376,8 @@
                         document.getElementById("map_component_type").value = "sensor";
                     }
                     resetClimateFields();
+                    document.getElementById("map_dps_custom").value = "";
+                    onMappingDpsChange();
                     onMappingComponentChange();
 
                     const mapEl = document.getElementById("mappingModal");
@@ -1673,6 +1679,19 @@
         }
     }
 
+    function onMappingDpsChange() {
+        const sel = document.getElementById("map_dps_select");
+        const wrap = document.getElementById("map_dps_custom_wrap");
+        const inp = document.getElementById("map_dps_custom");
+        if (!sel || !wrap) return;
+        if (sel.value === "custom") {
+            wrap.style.display = "block";
+            if (inp) inp.focus();
+        } else {
+            wrap.style.display = "none";
+        }
+    }
+
     function onMappingComponentChange() {
         const comp = document.getElementById("map_component_type").value;
         const sec = document.getElementById("climate-options-section");
@@ -1707,6 +1726,8 @@
         document.getElementById("map_payload_off").value = "";
         document.getElementById("map_value_map").value = "";
         resetClimateFields();
+        document.getElementById("map_dps_custom").value = "";
+        onMappingDpsChange();
         onMappingComponentChange();
         mappingModalObj.show();
     }
@@ -1725,7 +1746,18 @@
         sel.disabled = true;
         onMappingDeviceChange();
         setTimeout(() => {
-            document.getElementById("map_dps_select").value = m.dps_key;
+            const dpsSel = document.getElementById("map_dps_select");
+            const dpsCustom = document.getElementById("map_dps_custom");
+            const savedDps = String(m.dps_key || "");
+            const hasOpt = Array.from(dpsSel.options).some(o => o.value === savedDps && savedDps !== "custom");
+            if (hasOpt) {
+                dpsSel.value = savedDps;
+                dpsCustom.value = "";
+            } else {
+                dpsSel.value = "custom";
+                dpsCustom.value = savedDps;
+            }
+            onMappingDpsChange();
             document.getElementById("map_component_type").value = m.component || "sensor";
             document.getElementById("map_entity_name").value = m.entity_name || "";
             const ex = m.extra || {};
@@ -1788,12 +1820,21 @@
             });
         }
         addOpt(dpsSel, "custom", "Inny DPS (ręczny)");
+        onMappingDpsChange();
     }
 
     async function saveNewMapping() {
         const editId = document.getElementById("edit_map_id").value;
         const devId = document.getElementById("map_device_select").value;
-        const dps = document.getElementById("map_dps_select").value;
+        let dps = document.getElementById("map_dps_select").value;
+        if (dps === "custom") {
+            dps = (document.getElementById("map_dps_custom").value || "").trim();
+            if (!dps) {
+                alert("Wpisz ręcznie numer lub kod DPS (np. 1, 2, 3)!");
+                document.getElementById("map_dps_custom").focus();
+                return;
+            }
+        }
         const comp = document.getElementById("map_component_type").value;
         const name = document.getElementById("map_entity_name").value.trim();
         const unit = document.getElementById("map_unit").value.trim();
@@ -1994,15 +2035,4 @@
         await fetch(api("/api/settings"), {
             method: "POST",
             headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({
-                mqtt_host: document.getElementById("mqtt_host").value,
-                mqtt_port: parseInt(document.getElementById("mqtt_port").value) || 1883,
-                mqtt_user: document.getElementById("mqtt_user").value,
-                mqtt_password: document.getElementById("mqtt_password").value
-            })
-        });
-        alert("Zapisano ustawienia MQTT! Zrestartuj dodatek, aby zastosować.");
-    }
-</script>
-</body>
-</html>
+            

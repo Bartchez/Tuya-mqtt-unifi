@@ -64,6 +64,15 @@ class TuyaLocalManager:
         self.running = False
         self._poll_thread = None
         self._lock = threading.Lock()
+        self._ip_locks: Dict[str, threading.Lock] = {}
+
+    def _get_ip_lock(self, ip: str) -> threading.Lock:
+        """Zwraca per-IP lock, aby zapytania do tej samej bramki Zigbee/urządzenia nie zderzały się równolegle."""
+        key = (ip or "").strip() or "_default"
+        with self._lock:
+            if key not in self._ip_locks:
+                self._ip_locks[key] = threading.Lock()
+            return self._ip_locks[key]
 
     @staticmethod
     def resolve_dps_value(dps: dict, dps_key: str):
@@ -217,44 +226,45 @@ class TuyaLocalManager:
             seen = set()
             versions_to_try = [v for v in versions_to_try if not (v in seen or seen.add(v))]
 
-            for v in versions_to_try:
-                gw = None
-                try:
-                    logger.info(f"Wysylanie komendy Zigbee do {device_id} (CID={node_id}, bramka={gw_ip}, v{v}): {translated_updates}")
-                    gw = tinytuya.Device(gw_id, gw_ip, gw_key, version=float(v))
-                    gw.set_socketTimeout(2.0)
-                    gw.set_socketRetryLimit(1)
-                    gw.set_socketPersistent(True)
-                    sub = tinytuya.Device(device_id, cid=node_id, parent=gw)
-                    res = sub.set_multiple_values(translated_updates)
-                    logger.info(f"Odpowiedz Zigbee {device_id} (v{v}): {res}")
-                    if isinstance(res, dict) and "Error" in res:
-                        continue
-                    if abs(v - gw_ver) >= 0.01:
-                        if gw_id in self.devices:
-                            self.devices[gw_id]["version"] = str(v)
-                        dev_info["version"] = str(v)
-                        if self.on_version_detected:
-                            self.on_version_detected(gw_id, str(v))
-                            self.on_version_detected(device_id, str(v))
-                    if isinstance(res, dict) and "dps" in res and res["dps"]:
-                        self.on_status_update(device_id, res["dps"])
-                    else:
-                        time.sleep(0.15)
-                        status = sub.status()
-                        if isinstance(status, dict) and "dps" in status and status["dps"]:
-                            self.on_status_update(device_id, status["dps"])
+            with self._get_ip_lock(gw_ip):
+                for v in versions_to_try:
+                    gw = None
+                    try:
+                        logger.info(f"Wysylanie komendy Zigbee do {device_id} (CID={node_id}, bramka={gw_ip}, v{v}): {translated_updates}")
+                        gw = tinytuya.Device(gw_id, gw_ip, gw_key, version=float(v))
+                        gw.set_socketTimeout(2.0)
+                        gw.set_socketRetryLimit(1)
+                        gw.set_socketPersistent(True)
+                        sub = tinytuya.Device(device_id, cid=node_id, parent=gw)
+                        res = sub.set_multiple_values(translated_updates)
+                        logger.info(f"Odpowiedz Zigbee {device_id} (v{v}): {res}")
+                        if isinstance(res, dict) and "Error" in res:
+                            continue
+                        if abs(v - gw_ver) >= 0.01:
+                            if gw_id in self.devices:
+                                self.devices[gw_id]["version"] = str(v)
+                            dev_info["version"] = str(v)
+                            if self.on_version_detected:
+                                self.on_version_detected(gw_id, str(v))
+                                self.on_version_detected(device_id, str(v))
+                        if isinstance(res, dict) and "dps" in res and res["dps"] and (not res.get("cid") or str(res.get("cid")) == node_id):
+                            self.on_status_update(device_id, res["dps"])
                         else:
-                            self.on_status_update(device_id, translated_updates)
-                    return True
-                except Exception as e:
-                    logger.warning(f"Blad wysylania komendy Zigbee (v{v}) do {device_id}: {e}")
-                finally:
-                    if gw:
-                        try:
-                            gw.close()
-                        except Exception:
-                            pass
+                            time.sleep(0.15)
+                            status = sub.status()
+                            if isinstance(status, dict) and "dps" in status and status["dps"] and (not status.get("cid") or str(status.get("cid")) == node_id):
+                                self.on_status_update(device_id, status["dps"])
+                            else:
+                                self.on_status_update(device_id, translated_updates)
+                        return True
+                    except Exception as e:
+                        logger.warning(f"Blad wysylania komendy Zigbee (v{v}) do {device_id}: {e}")
+                    finally:
+                        if gw:
+                            try:
+                                gw.close()
+                            except Exception:
+                                pass
             return False
 
         # 2. Standardowe urządzenia Wi-Fi (z auto-detekcją wersji 3.4 / 3.3 / 3.5 / 3.1)
@@ -337,33 +347,38 @@ class TuyaLocalManager:
             seen = set()
             versions_to_try = [v for v in versions_to_try if not (v in seen or seen.add(v))]
 
-            for v in versions_to_try:
-                gw = None
-                try:
-                    gw = tinytuya.Device(gw_id, gw_ip, gw_key, version=float(v))
-                    gw.set_socketTimeout(1.5)
-                    gw.set_socketRetryLimit(1)
-                    gw.set_socketPersistent(True)
-                    sub = tinytuya.Device(device_id, cid=str(node_id).strip(), parent=gw)
-                    data = sub.status()
-                    if data and isinstance(data, dict) and "dps" in data and data["dps"]:
-                        if abs(v - gw_ver) >= 0.01:
-                            logger.info(f"Auto-wykryto wersje bramki Zigbee v{v} dla {gw_id} ({gw_ip})!")
-                            if gw_id in self.devices:
-                                self.devices[gw_id]["version"] = str(v)
-                            info["version"] = str(v)
-                            if self.on_version_detected:
-                                self.on_version_detected(gw_id, str(v))
-                                self.on_version_detected(device_id, str(v))
-                        return data["dps"]
-                except Exception as e:
-                    logger.debug(f"Odpytanie sub-device {device_id} (v{v}) zakonczone bledem: {e}")
-                finally:
-                    if gw:
-                        try:
-                            gw.close()
-                        except Exception:
-                            pass
+            with self._get_ip_lock(gw_ip):
+                for v in versions_to_try:
+                    gw = None
+                    try:
+                        gw = tinytuya.Device(gw_id, gw_ip, gw_key, version=float(v))
+                        gw.set_socketTimeout(1.5)
+                        gw.set_socketRetryLimit(1)
+                        gw.set_socketPersistent(True)
+                        sub = tinytuya.Device(device_id, cid=str(node_id).strip(), parent=gw)
+                        data = sub.status()
+                        if data and isinstance(data, dict) and "dps" in data and data["dps"]:
+                            # Upewnij się, że nie dostaliśmy DPS samej bramki zamiast podurządzenia
+                            resp_cid = data.get("cid")
+                            if resp_cid and str(resp_cid).strip() != str(node_id).strip():
+                                continue
+                            if abs(v - gw_ver) >= 0.01:
+                                logger.info(f"Auto-wykryto wersje bramki Zigbee v{v} dla {gw_id} ({gw_ip})!")
+                                if gw_id in self.devices:
+                                    self.devices[gw_id]["version"] = str(v)
+                                info["version"] = str(v)
+                                if self.on_version_detected:
+                                    self.on_version_detected(gw_id, str(v))
+                                    self.on_version_detected(device_id, str(v))
+                            return data["dps"]
+                    except Exception as e:
+                        logger.debug(f"Odpytanie sub-device {device_id} (v{v}) zakonczone bledem: {e}")
+                    finally:
+                        if gw:
+                            try:
+                                gw.close()
+                            except Exception:
+                                pass
             return {}
 
         if not ip or not local_key:
