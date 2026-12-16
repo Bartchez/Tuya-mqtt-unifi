@@ -2035,4 +2035,15 @@
         await fetch(api("/api/settings"), {
             method: "POST",
             headers: {"Content-Type": "application/json"},
-            
+            body: JSON.stringify({
+                mqtt_host: document.getElementById("mqtt_host").value,
+                mqtt_port: parseInt(document.getElementById("mqtt_port").value) || 1883,
+                mqtt_user: document.getElementById("mqtt_user").value,
+                mqtt_password: document.getElementById("mqtt_password").value
+            })
+        });
+        alert("Zapisano ustawienia MQTT! Zrestartuj dodatek, aby zastosować.");
+    }
+</script>
+</body>
+</html>
