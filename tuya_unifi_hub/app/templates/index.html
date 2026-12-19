@@ -59,6 +59,11 @@
             </button>
         </li>
         <li class="nav-item">
+            <button class="nav-link" id="groups-tab" data-bs-toggle="tab" data-bs-target="#tab-groups" type="button">
+                <i class="bi bi-collection me-1 text-success"></i> Grupy (MQTT)
+            </button>
+        </li>
+        <li class="nav-item">
             <button class="nav-link" id="qr-tab" data-bs-toggle="tab" data-bs-target="#tab-qr" type="button">
                 <i class="bi bi-qr-code-scan me-1"></i> Logowanie Tuya (Kod QR)
             </button>
@@ -163,15 +168,21 @@
         <!-- ZAKŁADKA 3: MAPOWANIE MQTT -->
         <div class="tab-pane fade" id="tab-mappings" role="tabpanel">
             <div class="card">
-                <div class="card-header d-flex justify-content-between align-items-center">
+                <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
                     <span><i class="bi bi-share me-2"></i>Kreator encji MQTT Home Assistant</span>
-                    <button class="btn btn-sm btn-success" onclick="openAddMappingModal()"><i class="bi bi-plus-circle"></i> Nowe mapowanie (Sensor/Switch/Light/Climate)</button>
+                    <div class="d-flex gap-2 flex-wrap">
+                        <button class="btn btn-sm btn-outline-primary" id="btn-test-all-mappings" onclick="startTestAllMappings()">
+                            <i class="bi bi-list-check me-1"></i> Testuj wszystkie (po kolei)
+                        </button>
+                        <button class="btn btn-sm btn-success" onclick="openAddMappingModal()"><i class="bi bi-plus-circle"></i> Nowe mapowanie (Sensor/Switch/Light/Climate)</button>
+                    </div>
                 </div>
                 <div class="card-body">
                     <p class="text-muted small">
                         Każde dodane tutaj mapowanie natychmiast generuje i wysyła konfigurację <strong>Home Assistant MQTT Discovery</strong>.
-                        Encja automatycznie pojawi się w Home Assistancie w integracji MQTT!
+                        Przy starcie dodatku automatycznie wykonywany jest sekwencyjny test MQTT wszystkich mapowań (po kolei).
                     </p>
+                    <div id="bulk-test-progress" class="mb-3" style="display:none;"></div>
                     <div class="table-responsive">
                         <table class="table table-striped align-middle">
                             <thead>
@@ -186,6 +197,37 @@
                             </thead>
                             <tbody id="mappings-table-body">
                                 <tr><td colspan="6" class="text-center py-4 text-muted">Brak skonfigurowanych mapowań MQTT.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ZAKŁADKA 4: GRUPY URZĄDZEŃ MQTT -->
+        <div class="tab-pane fade" id="tab-groups" role="tabpanel">
+            <div class="card">
+                <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <span><i class="bi bi-collection text-success me-2"></i>Grupy urządzeń MQTT (np. wszystkie światła w pokoju)</span>
+                    <button class="btn btn-sm btn-success" onclick="openAddGroupModal()"><i class="bi bi-plus-circle me-1"></i> Nowa grupa</button>
+                </div>
+                <div class="card-body">
+                    <p class="text-muted small">
+                        Połącz kilka urządzeń Tuya (np. 6 lamp z jednego pokoju) w jedną wspólną encję <strong>MQTT Switch</strong> (kompatybilną z F&amp;Home i Home Assistant).
+                        Jeden rozkaz MQTT włącza lub wyłącza wszystkie urządzenia z grupy po kolei, bez przeciążania bramki Zigbee.
+                    </p>
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>Nazwa grupy (MQTT)</th>
+                                    <th>Urządzenia w grupie (DPS)</th>
+                                    <th>Stan grupy</th>
+                                    <th class="text-end">Sterowanie i akcje</th>
+                                </tr>
+                            </thead>
+                            <tbody id="groups-table-body">
+                                <tr><td colspan="4" class="text-center py-4 text-muted">Brak zdefiniowanych grup. Kliknij „Nowa grupa”.</td></tr>
                             </tbody>
                         </table>
                     </div>
@@ -669,6 +711,46 @@
     </div>
 </div>
 
+<!-- MODAL: Tworzenie / Edycja Grupy MQTT -->
+<div class="modal fade" id="groupModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-success text-white">
+                <h5 class="modal-title" id="groupModalTitle"><i class="bi bi-collection me-2"></i>Nowa grupa urządzeń MQTT</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="edit_group_id">
+                <div class="row g-3 mb-3">
+                    <div class="col-md-8">
+                        <label class="form-label fw-bold">Nazwa grupy (widoczna w MQTT / F&amp;Home)</label>
+                        <input type="text" class="form-control" id="group_name" placeholder="np. Światła Gabinet" required>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label fw-bold">Typ encji MQTT</label>
+                        <select class="form-select" id="group_component">
+                            <option value="switch" selected>Switch (F&amp;Home / HA)</option>
+                            <option value="light">Light (HA)</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <label class="form-label fw-bold mb-0">Urządzenia w grupie</label>
+                    <button type="button" class="btn btn-sm btn-outline-success" onclick="addGroupMemberRow()">
+                        <i class="bi bi-plus-lg me-1"></i>Dodaj urządzenie
+                    </button>
+                </div>
+                <div id="group-members-container" class="d-flex flex-column gap-2"></div>
+                <small class="text-muted d-block mt-2">W polu DPS wpisz numer lub kod włącznika dla każdego urządzenia (dla żarówek Zigbee zwykle <code>1</code>, dla Wi-Fi często <code>20</code> lub <code>1</code>).</small>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Anuluj</button>
+                <button type="button" id="btn-save-group" class="btn btn-success" onclick="saveGroupForm()"><i class="bi bi-broadcast me-1"></i>Zapisz grupę i opublikuj MQTT</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script>
     const BASE_PATH = "{{ root_path }}" || "";
@@ -679,7 +761,9 @@
 
     let devicesCache = {};
     let mappingsCache = {};
+    let groupsCache = {};
     let matchesCache = [];
+    let bulkTestPollTimer = null;
     let networkClientsCache = [];
     let currentBindDeviceId = null;
 
@@ -745,6 +829,7 @@
     let forceIpModalObj = null;
     let testLanModalObj = null;
     let testMappingModalObj = null;
+    let groupModalObj = null;
     let currentDpsDeviceId = null;
 
     document.addEventListener("DOMContentLoaded", () => {
@@ -756,13 +841,16 @@
         forceIpModalObj     = new bootstrap.Modal(document.getElementById('forceIpModal'));
         testLanModalObj     = new bootstrap.Modal(document.getElementById('testLanModal'));
         testMappingModalObj = new bootstrap.Modal(document.getElementById('testMappingModal'));
+        groupModalObj       = new bootstrap.Modal(document.getElementById('groupModal'));
 
         refreshMatches();
         refreshDevices();
         refreshMappings();
+        refreshGroups();
         loadSettings();
         checkMqttStatus();
         fetchNetworkClients(false);
+        pollBulkTestStatus();
     });
 
     // ===== MQTT STATUS =====
@@ -1885,6 +1973,288 @@
         if (!confirm("Czy na pewno usunąć tę encję z Home Assistanta?")) return;
         await fetch(api(`/api/mappings/${mapId}`), { method: "DELETE" });
         refreshMappings();
+    }
+
+    // ===== SEKWENCYJNY TEST WSZYSTKICH MAPOWAŃ (PO KOLEI) =====
+    async function startTestAllMappings() {
+        const btn = document.getElementById("btn-test-all-mappings");
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch(api("/api/mappings/test_all"), { method: "POST" });
+            const data = await res.json();
+            if (data.already_running) {
+                renderBulkTestStatus(data.status);
+            }
+            pollBulkTestStatus();
+        } catch (err) {
+            alert("Błąd uruchamiania testu wszystkich urządzeń: " + err.message);
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async function pollBulkTestStatus() {
+        try {
+            const res = await fetch(api("/api/mappings/test_all/status"));
+            const st = await res.json();
+            renderBulkTestStatus(st);
+            if (st.running) {
+                if (bulkTestPollTimer) clearTimeout(bulkTestPollTimer);
+                bulkTestPollTimer = setTimeout(pollBulkTestStatus, 1200);
+            } else if (st.finished_at > 0) {
+                refreshDevices();
+                refreshGroups();
+            }
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    function renderBulkTestStatus(st) {
+        const box = document.getElementById("bulk-test-progress");
+        const btn = document.getElementById("btn-test-all-mappings");
+        if (!box || !st) return;
+
+        if (!st.running && (!st.total || st.finished_at === 0)) {
+            box.style.display = "none";
+            if (btn) btn.disabled = false;
+            return;
+        }
+
+        const pct = st.total > 0 ? Math.min(100, Math.round((st.done / st.total) * 100)) : 100;
+        const trigLabel = st.trigger === "startup" ? "Automatyczny test startowy" : "Test ręczny (po kolei)";
+        box.style.display = "block";
+
+        if (st.running) {
+            if (btn) btn.disabled = true;
+            box.innerHTML = `
+                <div class="alert alert-info py-2 mb-0">
+                    <div class="d-flex justify-content-between align-items-center mb-1 small">
+                        <span><span class="spinner-border spinner-border-sm me-2"></span><strong>${trigLabel}:</strong> ${st.done}/${st.total} &mdash; <code>${st.current || '...'}</code></span>
+                        <span>OK: <strong class="text-success">${st.ok}</strong> | Błędy: <strong class="text-danger">${st.failed}</strong></span>
+                    </div>
+                    <div class="progress" style="height: 8px;">
+                        <div class="progress-bar progress-bar-striped progress-bar-animated" style="width: ${pct}%"></div>
+                    </div>
+                </div>
+            `;
+        } else {
+            if (btn) btn.disabled = false;
+            const alertCls = st.failed === 0 ? "alert-success" : "alert-warning";
+            box.innerHTML = `
+                <div class="alert ${alertCls} py-2 mb-0 d-flex justify-content-between align-items-center flex-wrap gap-2 small">
+                    <span><i class="bi bi-check-circle-fill me-1"></i><strong>${trigLabel} zakończony:</strong> sprawdzono ${st.done}/${st.total} pozycji &nbsp;|&nbsp; OK: <strong>${st.ok}</strong> &nbsp;|&nbsp; Brak odpowiedzi/błędy: <strong>${st.failed}</strong></span>
+                    <button type="button" class="btn-close btn-sm" onclick="document.getElementById('bulk-test-progress').style.display='none'"></button>
+                </div>
+            `;
+        }
+    }
+
+    // ===== GRUPY URZĄDZEŃ MQTT =====
+    async function refreshGroups() {
+        try {
+            const res = await fetch(api("/api/groups"));
+            groupsCache = await res.json();
+            renderGroupsTable();
+        } catch (e) { console.error(e); }
+    }
+
+    function renderGroupsTable() {
+        const tbody = document.getElementById("groups-table-body");
+        if (!tbody) return;
+        const keys = Object.keys(groupsCache || {});
+        if (keys.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="4" class="text-center py-4 text-muted">Brak zdefiniowanych grup. Kliknij „Nowa grupa”, aby połączyć światła z jednego pokoju.</td></tr>`;
+            return;
+        }
+        tbody.innerHTML = "";
+        for (const gid of keys) {
+            const g = groupsCache[gid];
+            const memBadges = (g.members || []).map(m => {
+                const d = devicesCache[m.device_id];
+                const dName = d ? (d.name || m.device_id) : m.device_id;
+                return `<span class="badge bg-light text-dark border me-1 mb-1">${dName} <code class="text-primary">DPS:${m.dps_key}</code></span>`;
+            }).join("");
+            const stateBadge = g.current_state
+                ? `<span class="badge bg-success">ON</span>`
+                : `<span class="badge bg-secondary">OFF</span>`;
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+                <td>
+                    <strong>${g.name}</strong><br>
+                    <small class="text-muted font-monospace">group_${gid} (${(g.component || 'switch').toUpperCase()})</small>
+                </td>
+                <td>${memBadges || '<span class="text-muted small">Brak</span>'}</td>
+                <td>${stateBadge}</td>
+                <td class="text-end text-nowrap">
+                    <button class="btn btn-sm btn-success me-1" title="Włącz wszystkie w grupie" onclick="sendGroupCommand('${gid}', true)"><i class="bi bi-power me-1"></i>ON</button>
+                    <button class="btn btn-sm btn-outline-secondary me-1" title="Wyłącz wszystkie w grupie" onclick="sendGroupCommand('${gid}', false)"><i class="bi bi-power me-1"></i>OFF</button>
+                    <button class="btn btn-sm btn-outline-info me-1" title="Wyślij Discovery i stan do MQTT" onclick="publishGroupMqtt('${gid}', this)"><i class="bi bi-send"></i> MQTT</button>
+                    <button class="btn btn-sm btn-outline-primary me-1" title="Edytuj grupę" onclick="openEditGroup('${gid}')"><i class="bi bi-pencil"></i></button>
+                    <button class="btn btn-sm btn-outline-danger" title="Usuń grupę" onclick="deleteGroup('${gid}')"><i class="bi bi-trash"></i></button>
+                </td>
+            `;
+            tbody.appendChild(tr);
+        }
+    }
+
+    function addGroupMemberRow(selectedDevId = "", selectedDps = "1") {
+        const container = document.getElementById("group-members-container");
+        if (!container) return;
+        const row = document.createElement("div");
+        row.className = "input-group input-group-sm group-member-row";
+
+        const sel = document.createElement("select");
+        sel.className = "form-select group-member-dev";
+        const defOpt = document.createElement("option");
+        defOpt.value = "";
+        defOpt.textContent = "Wybierz urządzenie Tuya...";
+        sel.appendChild(defOpt);
+
+        const sortedDevs = Object.entries(devicesCache).sort((a, b) =>
+            (a[1].name || a[0]).localeCompare(b[1].name || b[0], "pl", { sensitivity: "base" })
+        );
+        for (const [id, d] of sortedDevs) {
+            const opt = document.createElement("option");
+            opt.value = id;
+            opt.textContent = `${d.name || id} (${d.ip || (d.node_id ? 'Zigbee' : 'Brak IP')})`;
+            sel.appendChild(opt);
+        }
+        if (selectedDevId) sel.value = selectedDevId;
+
+        const dpsSpan = document.createElement("span");
+        dpsSpan.className = "input-group-text";
+        dpsSpan.textContent = "DPS";
+
+        const dpsInp = document.createElement("input");
+        dpsInp.type = "text";
+        dpsInp.className = "form-control font-monospace group-member-dps";
+        dpsInp.style.maxWidth = "110px";
+        dpsInp.placeholder = "np. 1";
+        dpsInp.value = selectedDps || "1";
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn btn-outline-danger";
+        rmBtn.innerHTML = '<i class="bi bi-x-lg"></i>';
+        rmBtn.onclick = () => row.remove();
+
+        row.appendChild(sel);
+        row.appendChild(dpsSpan);
+        row.appendChild(dpsInp);
+        row.appendChild(rmBtn);
+        container.appendChild(row);
+    }
+
+    function openAddGroupModal() {
+        document.getElementById("groupModalTitle").innerHTML = '<i class="bi bi-collection me-2"></i>Nowa grupa urządzeń MQTT';
+        document.getElementById("edit_group_id").value = "";
+        document.getElementById("group_name").value = "";
+        document.getElementById("group_component").value = "switch";
+        document.getElementById("group-members-container").innerHTML = "";
+        addGroupMemberRow("", "1");
+        addGroupMemberRow("", "1");
+        groupModalObj.show();
+    }
+
+    function openEditGroup(gid) {
+        const g = groupsCache[gid];
+        if (!g) return;
+        document.getElementById("groupModalTitle").innerHTML = '<i class="bi bi-pencil me-2"></i>Edycja grupy: ' + g.name;
+        document.getElementById("edit_group_id").value = gid;
+        document.getElementById("group_name").value = g.name || "";
+        document.getElementById("group_component").value = g.component || "switch";
+        document.getElementById("group-members-container").innerHTML = "";
+        const mems = g.members || [];
+        if (mems.length === 0) {
+            addGroupMemberRow("", "1");
+        } else {
+            mems.forEach(m => addGroupMemberRow(m.device_id, m.dps_key));
+        }
+        groupModalObj.show();
+    }
+
+    async function saveGroupForm() {
+        const editId = document.getElementById("edit_group_id").value.trim();
+        const name = document.getElementById("group_name").value.trim();
+        const component = document.getElementById("group_component").value;
+        const rows = document.querySelectorAll("#group-members-container .group-member-row");
+        const members = [];
+        rows.forEach(r => {
+            const devId = r.querySelector(".group-member-dev")?.value?.trim();
+            const dpsKey = r.querySelector(".group-member-dps")?.value?.trim() || "1";
+            if (devId) members.push({ device_id: devId, dps_key: dpsKey });
+        });
+        if (!name) { alert("Podaj nazwę grupy!"); return; }
+        if (members.length === 0) { alert("Wybierz przynajmniej jedno urządzenie!"); return; }
+
+        const btn = document.getElementById("btn-save-group");
+        const origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Zapisywanie...';
+        try {
+            const res = await fetch(api("/api/groups"), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: editId || undefined, name, component, members })
+            });
+            const data = await res.json();
+            if (!data.success) {
+                alert("Błąd zapisu grupy: " + (data.error || "Nieznany błąd"));
+                return;
+            }
+            groupModalObj.hide();
+            await refreshGroups();
+        } catch (err) {
+            alert("Błąd połączenia: " + err.message);
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = origHtml;
+        }
+    }
+
+    async function deleteGroup(gid) {
+        if (!confirm("Czy na pewno usunąć tę grupę z MQTT / Home Assistant?")) return;
+        await fetch(api(`/api/groups/${encodeURIComponent(gid)}`), { method: "DELETE" });
+        refreshGroups();
+    }
+
+    async function sendGroupCommand(gid, state) {
+        try {
+            await fetch(api(`/api/groups/${encodeURIComponent(gid)}/command`), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ state })
+            });
+            setTimeout(refreshGroups, 800);
+        } catch (err) {
+            alert("Błąd sterowania grupą: " + err.message);
+        }
+    }
+
+    async function publishGroupMqtt(gid, btnEl) {
+        const origHtml = btnEl ? btnEl.innerHTML : "";
+        if (btnEl) { btnEl.disabled = true; btnEl.innerHTML = '<span class="spinner-border spinner-border-sm"></span>'; }
+        try {
+            const res = await fetch(api(`/api/groups/${encodeURIComponent(gid)}/publish`), { method: "POST" });
+            const data = await res.json();
+            if (data.success && btnEl) {
+                btnEl.classList.remove("btn-outline-info");
+                btnEl.classList.add("btn-success");
+                btnEl.innerHTML = '<i class="bi bi-check2"></i> OK';
+                setTimeout(() => {
+                    btnEl.classList.remove("btn-success");
+                    btnEl.classList.add("btn-outline-info");
+                    btnEl.innerHTML = origHtml;
+                    btnEl.disabled = false;
+                }, 2000);
+            } else {
+                alert("Błąd wysyłki MQTT: " + (data.error || "Nieznany błąd"));
+                if (btnEl) { btnEl.innerHTML = origHtml; btnEl.disabled = false; }
+            }
+        } catch (err) {
+            alert("Błąd: " + err.message);
+            if (btnEl) { btnEl.innerHTML = origHtml; btnEl.disabled = false; }
+        }
     }
 
     // ===== LOGOWANIE QR TUYA =====

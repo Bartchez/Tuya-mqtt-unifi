@@ -10,6 +10,7 @@ CONFIG_FILE = os.path.join(DATA_DIR, "settings.json")
 DEVICES_FILE = os.path.join(DATA_DIR, "devices.json")
 MAPPINGS_FILE = os.path.join(DATA_DIR, "mappings.json")
 MATCHES_FILE = os.path.join(DATA_DIR, "matches.json")
+GROUPS_FILE = os.path.join(DATA_DIR, "groups.json")
 
 def ensure_data_dir():
     if not os.path.exists(DATA_DIR):
@@ -114,3 +115,21 @@ class Storage:
         ensure_data_dir()
         with open(MATCHES_FILE, "w", encoding="utf-8") as f:
             json.dump(matches, f, indent=2)
+
+    @staticmethod
+    def load_groups() -> Dict[str, Any]:
+        """Pobiera grupy urządzeń MQTT (group_id -> {id, name, component, members: [{device_id, dps_key}]})"""
+        ensure_data_dir()
+        if os.path.exists(GROUPS_FILE):
+            try:
+                with open(GROUPS_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.error(f"Blad odczytu groups.json: {e}")
+        return {}
+
+    @staticmethod
+    def save_groups(groups: Dict[str, Any]):
+        ensure_data_dir()
+        with open(GROUPS_FILE, "w", encoding="utf-8") as f:
+            json.dump(groups, f, indent=2)

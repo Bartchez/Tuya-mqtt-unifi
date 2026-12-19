@@ -39,6 +39,22 @@ settings = Storage.load_settings()
 devices = Storage.load_devices()
 mappings = Storage.load_mappings()
 matches = Storage.load_matches()
+groups = Storage.load_groups()
+
+# Stan sekwencyjnego testu wszystkich mapowań (startowego i ręcznego)
+_bulk_test_lock = threading.Lock()
+_bulk_test_state: Dict[str, Any] = {
+    "running": False,
+    "trigger": "",
+    "total": 0,
+    "done": 0,
+    "ok": 0,
+    "failed": 0,
+    "current": "",
+    "started_at": 0,
+    "finished_at": 0,
+    "results": []
+}
 
 # Pamięć podręczna wykrytych klientów UniFi / LAN
 network_clients_cache = []
@@ -128,6 +144,11 @@ def on_local_status_update(device_id: str, dps: dict):
             if val is not None:
                 mqtt_service.publish_mapped_value(device_id, dps_k, val, extra, component=comp)
 
+    # Zaktualizuj stan grup, do których należy to urządzenie
+    for gid, g in list(groups.items()):
+        if any(str(mem.get("device_id")) == str(device_id) for mem in (g.get("members") or [])):
+            _publish_group_state(gid, g)
+
 def on_version_detected(device_id: str, version_str: str):
     if device_id in devices and str(devices[device_id].get("version", "")) != str(version_str):
         devices[device_id]["version"] = str(version_str)
@@ -206,42 +227,212 @@ def on_mqtt_command(device_id: str, dps_key: str, payload_str: str, sub_cmd: str
         daemon=True
     ).start()
 
-def publish_all_mappings():
-    """Republuje wszystkie discovery i ostatnie stany DPS po połączeniu z MQTT."""
-    time.sleep(0.5)
-    logger.info("Republowanie wszystkich mapowań MQTT po połączeniu z brokerem...")
-    
-    current_mappings = Storage.load_mappings()
-    current_devices = Storage.load_devices()
-    
-    for m in current_mappings.values():
-        try:
-            dev = current_devices.get(m["device_id"], {})
-            entity_name = (m.get("entity_name") or "").strip()
-            extra = dict(m.get("extra", {}) or {})
-            extra["version"] = dev.get("version", "3.3")
-            topic, cfg = MQTTDiscoveryBuilder.build_config(
-                component=m["component"],
-                device_id=m["device_id"],
-                device_name=dev.get("name", m["device_id"]),
-                dps_key=str(m["dps_key"]),
-                dps_name=entity_name,
-                extra_options=extra
-            )
-            mqtt_service.publish_discovery(topic, cfg)
-            mqtt_service.register_command_handler(m["device_id"], on_mqtt_command)
+def _is_truthy_state(val: Any) -> bool:
+    if val is True:
+        return True
+    if val is False or val is None:
+        return False
+    return str(val).strip().lower() in ["true", "on", "1", "presence", "present", "motion"]
 
-            dps_cache = dev.get("dps", {})
+def _compute_group_state(g: dict) -> bool:
+    for mem in (g.get("members") or []):
+        dev_id = mem.get("device_id")
+        dps_k = str(mem.get("dps_key") or "1")
+        dev = devices.get(dev_id, {})
+        val = TuyaLocalManager.resolve_dps_value(dev.get("dps", {}) or {}, dps_k)
+        if _is_truthy_state(val):
+            return True
+    return False
+
+def _publish_group_discovery(gid: str, g: dict):
+    virtual_id = f"group_{gid}"
+    comp = g.get("component", "switch")
+    name = (g.get("name") or gid).strip()
+    topic, cfg = MQTTDiscoveryBuilder.build_config(
+        component=comp,
+        device_id=virtual_id,
+        device_name=name,
+        dps_key="1",
+        dps_name=name,
+        extra_options={"version": "group"}
+    )
+    mqtt_service.publish_discovery(topic, cfg)
+    mqtt_service.register_command_handler(virtual_id, on_group_mqtt_command)
+    return topic, cfg
+
+def _publish_group_state(gid: str, g: dict, force_state: Any = None):
+    virtual_id = f"group_{gid}"
+    comp = g.get("component", "switch")
+    state_val = _compute_group_state(g) if force_state is None else bool(force_state)
+    return mqtt_service.publish_mapped_value(virtual_id, "1", state_val, {}, component=comp)
+
+def _execute_group_command(gid: str, is_on: bool):
+    g = groups.get(gid)
+    if not g:
+        return
+    members = g.get("members") or []
+    logger.info(f"Wykonywanie komendy grupowej '{g.get('name')}' ({gid}) -> {'ON' if is_on else 'OFF'} dla {len(members)} urzadzen")
+    _publish_group_state(gid, g, force_state=is_on)
+    for mem in members:
+        dev_id = mem.get("device_id")
+        dps_k = str(mem.get("dps_key") or "1")
+        if not dev_id:
+            continue
+        try:
+            tuya_local.send_dps_command(dev_id, {dps_k: is_on})
+        except Exception as e:
+            logger.error(f"Blad wysylania komendy grupowej do {dev_id} (DPS {dps_k}): {e}")
+        time.sleep(0.15)
+    _publish_group_state(gid, g, force_state=is_on)
+
+def on_group_mqtt_command(virtual_dev_id: str, dps_key: str, payload_str: str, sub_cmd: str = None):
+    gid = virtual_dev_id[len("group_"):] if virtual_dev_id.startswith("group_") else virtual_dev_id
+    logger.info(f"Odebrano rozkaz MQTT dla grupy {gid}: {payload_str}")
+    p_up = payload_str.strip().upper()
+    if p_up in ["ON", "TRUE", "1"]:
+        is_on = True
+    elif p_up in ["OFF", "FALSE", "0"]:
+        is_on = False
+    else:
+        logger.warning(f"Nieznana wartosc komendy grupowej dla {gid}: {payload_str}")
+        return
+    threading.Thread(target=_execute_group_command, args=(gid, is_on), daemon=True).start()
+
+def _run_sequential_test_all(trigger: str = "manual"):
+    """Sekwencyjnie (jedno po drugim) testuje wszystkie zmapowane urządzenia (LAN poll + Discovery + MQTT) oraz grupy."""
+    with _bulk_test_lock:
+        if _bulk_test_state["running"]:
+            logger.info("Sekwencyjny test wszystkich urzadzen juz trwa — pomijam duplikat.")
+            return
+        current_mappings = list(Storage.load_mappings().values())
+        current_groups = Storage.load_groups()
+        _bulk_test_state.update({
+            "running": True,
+            "trigger": trigger,
+            "total": len(current_mappings) + len(current_groups),
+            "done": 0,
+            "ok": 0,
+            "failed": 0,
+            "current": "Inicjalizacja...",
+            "started_at": time.time(),
+            "finished_at": 0,
+            "results": []
+        })
+
+    try:
+        current_devices = Storage.load_devices()
+        polled_cache: Dict[str, Any] = {}
+
+        # 1. Sekwencyjny test każdego mapowania po kolei
+        for m in current_mappings:
+            dev_id = m.get("device_id")
             dps_k = str(m.get("dps_key"))
             comp = m.get("component", "sensor")
-            val = _build_climate_state(dps_cache, dps_k, extra) if comp == "climate" else TuyaLocalManager.resolve_dps_value(dps_cache, dps_k)
-            if val is not None:
-                mqtt_service.publish_mapped_value(m["device_id"], dps_k, val, m.get("extra", {}), component=comp)
-        except Exception as e:
-            logger.error(f"Blad republowania mapowania {m}: {e}")
-    
-    mqtt_service.publish_status_online()
-    logger.info(f"Republowanie zakończone — {len(current_mappings)} mapowań.")
+            entity_name = (m.get("entity_name") or "").strip()
+            dev = devices.get(dev_id) or current_devices.get(dev_id, {})
+            label = entity_name or f"{dev.get('name', dev_id)} ({dps_k})"
+
+            _bulk_test_state["current"] = label
+            lan_ok = False
+            value_found = False
+            sent_payload = None
+            try:
+                if dev_id not in polled_cache:
+                    fresh_dps = tuya_local.poll_device_status(dev_id)
+                    polled_cache[dev_id] = fresh_dps if (fresh_dps and isinstance(fresh_dps, dict) and len(fresh_dps) > 0) else None
+                    if polled_cache[dev_id]:
+                        on_local_status_update(dev_id, polled_cache[dev_id])
+                    time.sleep(0.35)
+
+                active_dps = polled_cache[dev_id] or (devices.get(dev_id, {}).get("dps") or dev.get("dps") or {})
+                lan_ok = polled_cache[dev_id] is not None
+
+                extra = dict(m.get("extra", {}) or {})
+                extra["version"] = (devices.get(dev_id) or dev).get("version", "3.3")
+
+                topic, cfg = MQTTDiscoveryBuilder.build_config(
+                    component=comp,
+                    device_id=dev_id,
+                    device_name=(devices.get(dev_id) or dev).get("name", dev_id),
+                    dps_key=dps_k,
+                    dps_name=entity_name,
+                    extra_options=extra
+                )
+                mqtt_service.publish_discovery(topic, cfg)
+                mqtt_service.register_command_handler(dev_id, on_mqtt_command)
+
+                raw_val = _build_climate_state(active_dps, dps_k, extra) if comp == "climate" else TuyaLocalManager.resolve_dps_value(active_dps, dps_k)
+                if raw_val is not None:
+                    value_found = True
+                    sent_payload = mqtt_service.publish_mapped_value(dev_id, dps_k, raw_val, extra, component=comp)
+
+                is_ok = bool(mqtt_service.is_connected and (lan_ok or value_found))
+                if is_ok:
+                    _bulk_test_state["ok"] += 1
+                else:
+                    _bulk_test_state["failed"] += 1
+                _bulk_test_state["results"].append({
+                    "name": label,
+                    "device_id": dev_id,
+                    "dps_key": dps_k,
+                    "lan_ok": lan_ok,
+                    "payload": sent_payload,
+                    "ok": is_ok
+                })
+            except Exception as e:
+                logger.error(f"Blad sekwencyjnego testu mapowania {label}: {e}")
+                _bulk_test_state["failed"] += 1
+                _bulk_test_state["results"].append({
+                    "name": label,
+                    "device_id": dev_id,
+                    "dps_key": dps_k,
+                    "lan_ok": False,
+                    "payload": None,
+                    "ok": False,
+                    "error": str(e)
+                })
+            finally:
+                _bulk_test_state["done"] += 1
+
+        # 2. Sekwencyjna publikacja wszystkich grup MQTT
+        for gid, g in current_groups.items():
+            g_name = g.get("name", gid)
+            _bulk_test_state["current"] = f"Grupa: {g_name}"
+            try:
+                _publish_group_discovery(gid, g)
+                sent = _publish_group_state(gid, g)
+                _bulk_test_state["ok"] += 1
+                _bulk_test_state["results"].append({
+                    "name": f"Grupa: {g_name}",
+                    "device_id": f"group_{gid}",
+                    "dps_key": "1",
+                    "lan_ok": True,
+                    "payload": sent,
+                    "ok": True
+                })
+            except Exception as e:
+                logger.error(f"Blad publikacji grupy {g_name}: {e}")
+                _bulk_test_state["failed"] += 1
+            finally:
+                _bulk_test_state["done"] += 1
+                time.sleep(0.15)
+
+        mqtt_service.publish_status_online()
+        logger.info(
+            f"Sekwencyjny test ({trigger}) zakonczony: OK={_bulk_test_state['ok']}, "
+            f"Bledy={_bulk_test_state['failed']}, Razem={_bulk_test_state['total']}"
+        )
+    finally:
+        with _bulk_test_lock:
+            _bulk_test_state["running"] = False
+            _bulk_test_state["current"] = ""
+            _bulk_test_state["finished_at"] = time.time()
+
+def publish_all_mappings():
+    """Republuje wszystkie discovery i uruchamia automatyczny sekwencyjny test MQTT po połączeniu z brokerem."""
+    time.sleep(0.8)
+    logger.info("Polaczono z MQTT — uruchamiam automatyczny sekwencyjny test MQTT dla wszystkich mapowan i grup...")
+    _run_sequential_test_all(trigger="startup")
 
 @app.on_event("startup")
 def startup_event():
@@ -556,6 +747,97 @@ async def force_publish_mapping(map_id: str, req: Request):
         "payload": sent_payload,
         "source": source
     }
+
+@app.post("/api/mappings/test_all")
+async def start_test_all_mappings():
+    """Uruchamia sekwencyjny (po kolei) test LAN + MQTT dla wszystkich mapowań i grup."""
+    with _bulk_test_lock:
+        if _bulk_test_state["running"]:
+            return {"started": False, "already_running": True, "status": dict(_bulk_test_state)}
+    threading.Thread(target=_run_sequential_test_all, args=("manual",), daemon=True).start()
+    return {"started": True, "already_running": False}
+
+@app.get("/api/mappings/test_all/status")
+async def get_test_all_status():
+    return dict(_bulk_test_state)
+
+# --- ENDPOINTY GRUP URZĄDZEŃ MQTT ---
+
+@app.get("/api/groups")
+async def get_groups():
+    current = Storage.load_groups()
+    result = {}
+    for gid, g in current.items():
+        g_copy = dict(g)
+        g_copy["current_state"] = _compute_group_state(g)
+        result[gid] = g_copy
+    return result
+
+@app.post("/api/groups")
+async def save_group(req: Request):
+    body = await req.json()
+    gid = (body.get("id") or "").strip() or f"grp_{int(time.time() * 1000)}"
+    name = (body.get("name") or "").strip()
+    comp = (body.get("component") or "switch").strip()
+    members = body.get("members") or []
+    if not name or not members:
+        return {"success": False, "error": "Podaj nazwę grupy i wybierz przynajmniej jedno urządzenie."}
+
+    cleaned_members = []
+    for mem in members:
+        dev_id = str(mem.get("device_id") or "").strip()
+        dps_k = str(mem.get("dps_key") or "1").strip()
+        if dev_id and dps_k:
+            cleaned_members.append({"device_id": dev_id, "dps_key": dps_k})
+
+    if not cleaned_members:
+        return {"success": False, "error": "Lista urządzeń w grupie jest pusta."}
+
+    groups[gid] = {
+        "id": gid,
+        "name": name,
+        "component": comp,
+        "members": cleaned_members
+    }
+    Storage.save_groups(groups)
+    topic, cfg = _publish_group_discovery(gid, groups[gid])
+    payload = _publish_group_state(gid, groups[gid])
+    return {"success": True, "group": groups[gid], "discovery_topic": topic, "payload": payload}
+
+@app.delete("/api/groups/{group_id}")
+async def delete_group(group_id: str):
+    if group_id in groups:
+        g = groups[group_id]
+        topic, _ = MQTTDiscoveryBuilder.build_config(
+            component=g.get("component", "switch"),
+            device_id=f"group_{group_id}",
+            device_name=g.get("name", group_id),
+            dps_key="1",
+            dps_name=g.get("name", group_id)
+        )
+        mqtt_service.remove_discovery(topic)
+        del groups[group_id]
+        Storage.save_groups(groups)
+    return {"success": True}
+
+@app.post("/api/groups/{group_id}/command")
+async def command_group(group_id: str, req: Request):
+    if group_id not in groups:
+        return {"success": False, "error": f"Nie znaleziono grupy {group_id}"}
+    body = await req.json()
+    state = _is_truthy_state(body.get("state"))
+    threading.Thread(target=_execute_group_command, args=(group_id, state), daemon=True).start()
+    return {"success": True, "state": state}
+
+@app.post("/api/groups/{group_id}/publish")
+async def publish_group_now(group_id: str):
+    if group_id not in groups:
+        return {"success": False, "error": f"Nie znaleziono grupy {group_id}"}
+    if not mqtt_service.is_connected:
+        return {"success": False, "error": "Broker MQTT jest rozłączony"}
+    topic, cfg = _publish_group_discovery(group_id, groups[group_id])
+    payload = _publish_group_state(group_id, groups[group_id])
+    return {"success": True, "topic": cfg.get("stat_t") or cfg.get("state_topic"), "payload": payload}
 
 # --- ENDPOINTY UNIFI & SIECI LAN ---
 
