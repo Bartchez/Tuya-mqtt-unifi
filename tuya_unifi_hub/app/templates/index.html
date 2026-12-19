@@ -734,14 +734,34 @@
                         </select>
                     </div>
                 </div>
-                <div class="d-flex justify-content-between align-items-center mb-2">
-                    <label class="form-label fw-bold mb-0">Urządzenia w grupie</label>
-                    <button type="button" class="btn btn-sm btn-outline-success" onclick="addGroupMemberRow()">
-                        <i class="bi bi-plus-lg me-1"></i>Dodaj urządzenie
-                    </button>
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                    <label class="form-label fw-bold mb-0">
+                        Zaznacz urządzenia w grupie <span id="group-selected-count" class="badge bg-success ms-1">0</span>
+                    </label>
+                    <div class="d-flex gap-1 align-items-center flex-wrap">
+                        <div class="input-group input-group-sm" style="width: 230px;">
+                            <span class="input-group-text bg-white"><i class="bi bi-search text-muted"></i></span>
+                            <input type="text" class="form-control" id="group-member-search" placeholder="Filtruj (np. Gabinet)..." oninput="filterGroupMembersChecklist()">
+                            <button class="btn btn-outline-secondary" type="button" title="Wyczyść" onclick="document.getElementById('group-member-search').value=''; filterGroupMembersChecklist();"><i class="bi bi-x"></i></button>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline-success" onclick="toggleVisibleGroupMembers(true)">Zaznacz widoczne</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" onclick="toggleVisibleGroupMembers(false)">Odznacz widoczne</button>
+                    </div>
                 </div>
-                <div id="group-members-container" class="d-flex flex-column gap-2"></div>
-                <small class="text-muted d-block mt-2">W polu DPS wpisz numer lub kod włącznika dla każdego urządzenia (dla żarówek Zigbee zwykle <code>1</code>, dla Wi-Fi często <code>20</code> lub <code>1</code>).</small>
+                <div class="table-responsive border rounded" style="max-height: 360px; overflow-y: auto;">
+                    <table class="table table-sm table-hover align-middle mb-0">
+                        <thead class="table-light sticky-top">
+                            <tr>
+                                <th style="width: 38px;" class="text-center"><i class="bi bi-check2-square"></i></th>
+                                <th>Urządzenie Tuya</th>
+                                <th style="width: 150px;">IP / Typ</th>
+                                <th style="width: 110px;">DPS</th>
+                            </tr>
+                        </thead>
+                        <tbody id="group-members-checklist"></tbody>
+                    </table>
+                </div>
+                <small class="text-muted d-block mt-2">Zaznacz ptaszkiem urządzenia (możesz przefiltrować listę np. po nazwie pokoju). Pole DPS domyślnie pobiera się z istniejącego mapowania lub ustawia <code>1</code>.</small>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Anuluj</button>
@@ -2097,52 +2117,116 @@
         }
     }
 
-    function addGroupMemberRow(selectedDevId = "", selectedDps = "1") {
-        const container = document.getElementById("group-members-container");
-        if (!container) return;
-        const row = document.createElement("div");
-        row.className = "input-group input-group-sm group-member-row";
-
-        const sel = document.createElement("select");
-        sel.className = "form-select group-member-dev";
-        const defOpt = document.createElement("option");
-        defOpt.value = "";
-        defOpt.textContent = "Wybierz urządzenie Tuya...";
-        sel.appendChild(defOpt);
-
-        const sortedDevs = Object.entries(devicesCache).sort((a, b) =>
-            (a[1].name || a[0]).localeCompare(b[1].name || b[0], "pl", { sensitivity: "base" })
-        );
-        for (const [id, d] of sortedDevs) {
-            const opt = document.createElement("option");
-            opt.value = id;
-            opt.textContent = `${d.name || id} (${d.ip || (d.node_id ? 'Zigbee' : 'Brak IP')})`;
-            sel.appendChild(opt);
+    function getDefaultSwitchDpsForDevice(devId) {
+        for (const m of Object.values(mappingsCache || {})) {
+            if (m.device_id === devId && (m.component === "switch" || m.component === "light")) {
+                return String(m.dps_key || "1");
+            }
         }
-        if (selectedDevId) sel.value = selectedDevId;
+        const dev = devicesCache[devId];
+        if (dev && dev.dps) {
+            if ("1" in dev.dps) return "1";
+            if ("20" in dev.dps) return "20";
+            if ("switch_led" in dev.dps) return "switch_led";
+            if ("switch_1" in dev.dps) return "switch_1";
+        }
+        return "1";
+    }
 
-        const dpsSpan = document.createElement("span");
-        dpsSpan.className = "input-group-text";
-        dpsSpan.textContent = "DPS";
+    function updateGroupSelectedCount() {
+        const checked = document.querySelectorAll("#group-members-checklist .group-member-cb:checked").length;
+        const badge = document.getElementById("group-selected-count");
+        if (badge) badge.textContent = String(checked);
+    }
 
-        const dpsInp = document.createElement("input");
-        dpsInp.type = "text";
-        dpsInp.className = "form-control font-monospace group-member-dps";
-        dpsInp.style.maxWidth = "110px";
-        dpsInp.placeholder = "np. 1";
-        dpsInp.value = selectedDps || "1";
+    function renderGroupMembersChecklist(selectedMap = {}) {
+        const tbody = document.getElementById("group-members-checklist");
+        if (!tbody) return;
+        tbody.innerHTML = "";
 
-        const rmBtn = document.createElement("button");
-        rmBtn.type = "button";
-        rmBtn.className = "btn btn-outline-danger";
-        rmBtn.innerHTML = '<i class="bi bi-x-lg"></i>';
-        rmBtn.onclick = () => row.remove();
+        const sortedDevs = Object.entries(devicesCache || {}).sort((a, b) => {
+            const aSel = Object.prototype.hasOwnProperty.call(selectedMap, a[0]) ? 0 : 1;
+            const bSel = Object.prototype.hasOwnProperty.call(selectedMap, b[0]) ? 0 : 1;
+            if (aSel !== bSel) return aSel - bSel;
+            return (a[1].name || a[0]).localeCompare(b[1].name || b[0], "pl", { sensitivity: "base" });
+        });
 
-        row.appendChild(sel);
-        row.appendChild(dpsSpan);
-        row.appendChild(dpsInp);
-        row.appendChild(rmBtn);
-        container.appendChild(row);
+        if (sortedDevs.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="4" class="text-center py-3 text-muted">Brak urządzeń Tuya.</td></tr>`;
+            updateGroupSelectedCount();
+            return;
+        }
+
+        for (const [id, d] of sortedDevs) {
+            const isChecked = Object.prototype.hasOwnProperty.call(selectedMap, id);
+            const dpsVal = isChecked ? selectedMap[id] : getDefaultSwitchDpsForDevice(id);
+            const devName = d.name || id;
+            const ipLabel = d.ip ? d.ip : (d.node_id ? "Zigbee" : "Brak IP");
+
+            const tr = document.createElement("tr");
+            tr.className = "group-checklist-row" + (isChecked ? " table-success" : "");
+            tr.dataset.search = `${devName} ${id} ${ipLabel}`.toLowerCase();
+            tr.dataset.devId = id;
+
+            const tdCb = document.createElement("td");
+            tdCb.className = "text-center";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.className = "form-check-input group-member-cb";
+            cb.style.cursor = "pointer";
+            cb.checked = isChecked;
+            cb.onchange = () => {
+                tr.classList.toggle("table-success", cb.checked);
+                updateGroupSelectedCount();
+            };
+            tdCb.appendChild(cb);
+
+            const tdName = document.createElement("td");
+            tdName.style.cursor = "pointer";
+            tdName.innerHTML = `<strong>${devName}</strong><br><small class="text-muted font-monospace">${id}</small>`;
+            tdName.onclick = () => {
+                cb.checked = !cb.checked;
+                tr.classList.toggle("table-success", cb.checked);
+                updateGroupSelectedCount();
+            };
+
+            const tdIp = document.createElement("td");
+            tdIp.innerHTML = `<span class="badge bg-light text-dark border font-monospace">${ipLabel}</span>`;
+
+            const tdDps = document.createElement("td");
+            const dpsInp = document.createElement("input");
+            dpsInp.type = "text";
+            dpsInp.className = "form-control form-control-sm font-monospace group-member-dps";
+            dpsInp.value = dpsVal;
+            dpsInp.placeholder = "1";
+            tdDps.appendChild(dpsInp);
+
+            tr.appendChild(tdCb);
+            tr.appendChild(tdName);
+            tr.appendChild(tdIp);
+            tr.appendChild(tdDps);
+            tbody.appendChild(tr);
+        }
+        updateGroupSelectedCount();
+    }
+
+    function filterGroupMembersChecklist() {
+        const q = (document.getElementById("group-member-search")?.value || "").trim().toLowerCase();
+        document.querySelectorAll("#group-members-checklist .group-checklist-row").forEach(tr => {
+            tr.style.display = (!q || (tr.dataset.search || "").includes(q)) ? "" : "none";
+        });
+    }
+
+    function toggleVisibleGroupMembers(checkedState) {
+        document.querySelectorAll("#group-members-checklist .group-checklist-row").forEach(tr => {
+            if (tr.style.display === "none") return;
+            const cb = tr.querySelector(".group-member-cb");
+            if (cb) {
+                cb.checked = checkedState;
+                tr.classList.toggle("table-success", checkedState);
+            }
+        });
+        updateGroupSelectedCount();
     }
 
     function openAddGroupModal() {
@@ -2150,9 +2234,9 @@
         document.getElementById("edit_group_id").value = "";
         document.getElementById("group_name").value = "";
         document.getElementById("group_component").value = "switch";
-        document.getElementById("group-members-container").innerHTML = "";
-        addGroupMemberRow("", "1");
-        addGroupMemberRow("", "1");
+        const searchEl = document.getElementById("group-member-search");
+        if (searchEl) searchEl.value = "";
+        renderGroupMembersChecklist({});
         groupModalObj.show();
     }
 
@@ -2163,13 +2247,13 @@
         document.getElementById("edit_group_id").value = gid;
         document.getElementById("group_name").value = g.name || "";
         document.getElementById("group_component").value = g.component || "switch";
-        document.getElementById("group-members-container").innerHTML = "";
-        const mems = g.members || [];
-        if (mems.length === 0) {
-            addGroupMemberRow("", "1");
-        } else {
-            mems.forEach(m => addGroupMemberRow(m.device_id, m.dps_key));
-        }
+        const searchEl = document.getElementById("group-member-search");
+        if (searchEl) searchEl.value = "";
+        const selectedMap = {};
+        (g.members || []).forEach(m => {
+            if (m.device_id) selectedMap[m.device_id] = String(m.dps_key || "1");
+        });
+        renderGroupMembersChecklist(selectedMap);
         groupModalObj.show();
     }
 
@@ -2177,15 +2261,18 @@
         const editId = document.getElementById("edit_group_id").value.trim();
         const name = document.getElementById("group_name").value.trim();
         const component = document.getElementById("group_component").value;
-        const rows = document.querySelectorAll("#group-members-container .group-member-row");
+        const rows = document.querySelectorAll("#group-members-checklist .group-checklist-row");
         const members = [];
         rows.forEach(r => {
-            const devId = r.querySelector(".group-member-dev")?.value?.trim();
-            const dpsKey = r.querySelector(".group-member-dps")?.value?.trim() || "1";
-            if (devId) members.push({ device_id: devId, dps_key: dpsKey });
+            const cb = r.querySelector(".group-member-cb");
+            if (cb && cb.checked) {
+                const devId = (r.dataset.devId || "").trim();
+                const dpsKey = (r.querySelector(".group-member-dps")?.value || "").trim() || "1";
+                if (devId) members.push({ device_id: devId, dps_key: dpsKey });
+            }
         });
         if (!name) { alert("Podaj nazwę grupy!"); return; }
-        if (members.length === 0) { alert("Wybierz przynajmniej jedno urządzenie!"); return; }
+        if (members.length === 0) { alert("Zaznacz przynajmniej jedno urządzenie!"); return; }
 
         const btn = document.getElementById("btn-save-group");
         const origHtml = btn.innerHTML;
